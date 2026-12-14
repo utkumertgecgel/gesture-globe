@@ -15,6 +15,7 @@
 
 ---
 
+
 ## 🇬🇧 English
 
 **GestureGlobe** is a browser-based 3D interactive Earth explorer controlled entirely through real-time hand gestures via a standard webcam—with full mouse/wheel fallback.
