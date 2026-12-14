@@ -175,7 +175,7 @@ Ardından tarayıcıda **`http://localhost:8090`** adresini açıp kamera izni v
 
 ## 👤 Author / Geliştirici
 
-**Utku Mert Geçgel** — Computer Engineering, Istanbul Gedik University  
+**Utku Mert Geçgel** — Computer Engineer
 GitHub: [@utkumertgecgel](https://github.com/utkumertgecgel)
 
 ## 📄 License / Lisans
