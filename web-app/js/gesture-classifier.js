@@ -1,373 +1,398 @@
 /**
- * GestureClassifier v3 — ONNX CNN Model + Rule-Based Fallback
- * 
- * Gesture'lar:
- *   open_palm  → Küreyi döndür
- *   pinch      → Zoom in/out
- *   fist       → Durdur
- *   none       → Hiçbir şey yapma
+ * GestureClassifier v5 — Sanal Joystick + 👍/👎 Zoom + İşaret Parmağı Ülke Seçimi
+ *
+ * Tüm hareketler Google MediaPipe GestureRecognizer'ın yerleşik yüksek doğruluklu sınıflarıdır
+ * + 2D en-boy oranlı geometrik destek (Z derinlik gürültüsünden tamamen arındırılmış):
+ *
+ *   open_palm   -> ✋ Sanal Joystick: el ortada durur, hafif sağ/sol/yukarı/aşağı tutunca kesintisiz döner
+ *   thumb_up    -> 👍 Yakınlaş (Zoom In) — pürüzsüz sürekli yakınlaştırma
+ *   thumb_down  -> 👎 Uzaklaş (Zoom Out) — pürüzsüz sürekli uzaklaştırma
+ *   point       -> ☝️ İşaret Parmağı — küreyi sabitler, lazer imleç ile ülke seçer
+ *   fist        -> ✊ Yumruk — anında fren / durdur
+ *   two_hands   -> ⚠️ Çift el algılandı (tek el uyarısı)
+ *   none        -> Nötr / el yok
  */
+
+class OneEuroFilter1D {
+    constructor(minCutoff = 1.4, beta = 0.04, dCutoff = 1.0) {
+        this.minCutoff = minCutoff;
+        this.beta = beta;
+        this.dCutoff = dCutoff;
+        this.xPrev = null;
+        this.dxPrev = 0;
+        this.tPrev = null;
+    }
+
+    reset() {
+        this.xPrev = null;
+        this.dxPrev = 0;
+        this.tPrev = null;
+    }
+
+    _alpha(cutoff, dt) {
+        const tau = 1.0 / (2 * Math.PI * cutoff);
+        return 1.0 / (1.0 + tau / dt);
+    }
+
+    filter(x, timestampMs) {
+        if (this.xPrev === null || this.tPrev === null) {
+            this.xPrev = x;
+            this.dxPrev = 0;
+            this.tPrev = timestampMs;
+            return x;
+        }
+
+        const dt = Math.max((timestampMs - this.tPrev) / 1000, 1 / 120);
+        this.tPrev = timestampMs;
+
+        const dx = (x - this.xPrev) / dt;
+        const aD = this._alpha(this.dCutoff, dt);
+        const dxHat = aD * dx + (1 - aD) * this.dxPrev;
+        this.dxPrev = dxHat;
+
+        const cutoff = this.minCutoff + this.beta * Math.abs(dxHat);
+        const aX = this._alpha(cutoff, dt);
+        const xHat = aX * x + (1 - aX) * this.xPrev;
+        this.xPrev = xHat;
+        return xHat;
+    }
+}
+
+class OneEuroFilter2D {
+    constructor(minCutoff = 1.4, beta = 0.04) {
+        this.fx = new OneEuroFilter1D(minCutoff, beta);
+        this.fy = new OneEuroFilter1D(minCutoff, beta);
+    }
+    reset() {
+        this.fx.reset();
+        this.fy.reset();
+    }
+    filter(x, y, t) {
+        return { x: this.fx.filter(x, t), y: this.fy.filter(y, t) };
+    }
+}
 
 class GestureClassifier {
     constructor() {
-        this.session = null;
-        this.useModel = false;
-        // Model 4 sınıf döndürür (label_map'ten gelir)
-        this.modelClassNames = ['fist', 'open_palm', 'pinch'];
-        // UI için tüm gesture isimleri (none dahil)
-        this.gestureNames = ['open_palm', 'pinch', 'fist', 'none'];
+        this.gestureNames = ['open_palm', 'point', 'thumb_up', 'thumb_down', 'fist'];
         this.gestureIcons = {
-            'open_palm': '✋',
-            'pinch': '🤏',
-            'fist': '✊',
-            'none': '—'
+            open_palm: '✋',
+            point: '☝️',
+            thumb_up: '👍',
+            thumb_down: '👎',
+            fist: '✊',
+            two_hands: '⚠️',
+            none: '—'
         };
         this.gestureTR = {
-            'open_palm': 'Açık Avuç',
-            'pinch': 'Kıstırma',
-            'fist': 'Yumruk',
-            'none': 'Bekleniyor'
+            open_palm: 'Açık Avuç (Joystick)',
+            point: 'İşaret Parmağı',
+            thumb_up: 'Yakınlaş',
+            thumb_down: 'Uzaklaş',
+            fist: 'Yumruk (Durdur)',
+            two_hands: 'Tek El Kullanın',
+            none: 'Bekleniyor'
         };
 
-        // Smoothing: Son N frame — titreşimi önler
-        this.historySize = 3;  // Daha hizli tepki
-        this.history = [];
+        // Kararlı geçiş filtresi
+        this.stableGesture = 'none';
+        this.candidateGesture = 'none';
+        this.candidateFrames = 0;
 
-        // Hareket takibi
-        this.prevPalmCenter = null;
-        this.prevPinchDist = null;
-        this.palmDeltaX = 0;
-        this.palmDeltaY = 0;
-        this.pinchDelta = 0;
+        // One-Euro filtreleri
+        this.palmFilter = new OneEuroFilter2D(2.2, 0.08);
+        this.pointerFilter = new OneEuroFilter2D(1.25, 0.08);
 
-        // Stabilite: Aynı gesture N frame boyunca tutarlıysa değiştir
-        this.currentStableGesture = 'none';
-        this.stableCount = 0;
-        this.stableThreshold = 2;  // Daha hizli gecis
-
-        // Model confidence esigi — altindaysa "none" kabul et
-        this.confidenceThreshold = 0.55;  // Biraz daha toleransli
-
-        // Zoom accumulator — kucuk hareketleri biriktirir
-        this.zoomAccum = 0;
+        // Sanal Joystick çapası (el açıldığında rahat tutulan noktaya sabitlenir)
+        this.joyAnchor = null;      // { x, y } ham kamera koordinatında (0..1)
+        this.joyDeadzone = 0.052;   // Durma bölgesi yarıçapı (kamera yüksekliği cinsinden)
+        this.joyMaxRadius = 0.24;   // Tam hız yarıçapı
     }
 
-    async loadModel(modelPath) {
-        try {
-            // ONNX modelini yükle
-            this.session = await ort.InferenceSession.create(modelPath);
-            
-            const labelResponse = await fetch('models/label_map.json');
-            if (labelResponse.ok) {
-                const labelMap = await labelResponse.json();
-                // Model sınıf isimleri (index sıralı)
-                this.modelClassNames = [];
-                const keys = Object.keys(labelMap).sort((a,b) => parseInt(a) - parseInt(b));
-                for (const k of keys) {
-                    this.modelClassNames.push(labelMap[k]);
-                }
-            }
-
-            this.useModel = true;
-            console.log('✅ ONNX CNN Modeli yüklendi! Sınıflar:', this.modelClassNames);
-            console.log('   Input names:', this.session.inputNames);
-            console.log('   Output names:', this.session.outputNames);
-        } catch (e) {
-            console.warn('⚠️ Model yüklenemedi, rule-based mod aktif:', e.message);
-            this.useModel = false;
-        }
+    resetAnchors() {
+        this.joyAnchor = null;
+        this.palmFilter.reset();
+        this.pointerFilter.reset();
     }
 
-    /**
-     * Ana sınıflandırma (async — ONNX inference)
-     */
-    async classify(landmarks) {
-        if (!landmarks) {
-            this.prevPalmCenter = null;
-            this.prevPinchDist = null;
-            this.palmDeltaX = 0;
-            this.palmDeltaY = 0;
-            this.pinchDelta = 0;
+    process(payload) {
+        const {
+            handCount,
+            timestampMs,
+            landmarks,
+            mpGestures,
+            handedness,
+            aspectRatio = 4 / 3
+        } = payload;
+
+        const emptyScores = { open_palm: 0, point: 0, thumb_up: 0, thumb_down: 0, fist: 0 };
+
+        // 1. Çift el algılandı -> tek el uyarısı
+        if (handCount >= 2) {
+            this.stableGesture = 'two_hands';
+            this.candidateGesture = 'two_hands';
+            this.candidateFrames = 0;
+            this.resetAnchors();
             return {
-                gesture: 'none', confidence: 1.0,
-                allConfidences: { open_palm: 0, pinch: 0, fist: 0, none: 1 },
-                palmDeltaX: 0, palmDeltaY: 0, pinchDelta: 0
+                gesture: 'two_hands',
+                confidence: 1.0,
+                multiHandWarning: true,
+                handCount,
+                handedness: null,
+                allScores: emptyScores,
+                joystick: null,
+                pointerPos: null
             };
         }
 
-        // Parmak durumlarını hesapla (debug overlay için)
-        this.getFingerStates(landmarks);
+        // 2. El yok -> sıfırla
+        if (handCount === 0 || !landmarks) {
+            this._updateStability('none', 2);
+            this.resetAnchors();
+            return {
+                gesture: 'none',
+                confidence: 0,
+                multiHandWarning: false,
+                handCount: 0,
+                handedness: null,
+                allScores: emptyScores,
+                joystick: null,
+                pointerPos: null
+            };
+        }
 
-        // Sınıflandır
-        let result;
-        if (this.useModel && this.session) {
-            result = await this.classifyWithONNX(landmarks);
+        // 3. Tek el (sağ veya sol): MediaPipe yerleşik sınıf + 2D en-boy oranlı geometri
+        const metrics = this._compute2DMetrics(landmarks, aspectRatio);
+        const topMp = mpGestures && mpGestures.length > 0 ? mpGestures[0] : null;
+        const mpName = topMp ? topMp.categoryName : 'None';
+        const mpScore = topMp ? topMp.score : 0;
+
+        const { rawGesture, confidence, allScores } = this._decideGesture(mpName, mpScore, metrics);
+
+        // Geçiş histerezisi: açık avuç veya işaret sırasında 1 karelik gürültüye kapılma
+        const requiredFrames = (rawGesture === 'none' && this.stableGesture !== 'none') ? 3 : 2;
+        const prevStable = this.stableGesture;
+        const gesture = this._updateStability(rawGesture, requiredFrames);
+        const gestureChanged = gesture !== prevStable;
+
+        let joystick = null;
+        let pointerPos = null;
+
+        if (gesture === 'open_palm') {
+            // Avuç merkezi (bilek + işaret/orta/serçe dibi ortalaması -> parmak hareketinden etkilenmez)
+            const rawX = (landmarks[0].x + landmarks[5].x + landmarks[9].x + landmarks[17].x) / 4;
+            const rawY = (landmarks[0].y + landmarks[5].y + landmarks[9].y + landmarks[17].y) / 4;
+
+            if (gestureChanged || !this.joyAnchor) {
+                this.palmFilter.reset();
+                const p = this.palmFilter.filter(rawX, rawY, timestampMs);
+                // Çapayı kameranın kenarlarına yapışmaması için [0.18..0.82] içine hafifçe sınırla
+                this.joyAnchor = {
+                    x: Math.max(0.18, Math.min(0.82, p.x)),
+                    y: Math.max(0.18, Math.min(0.82, p.y))
+                };
+                joystick = {
+                    anchorX: this.joyAnchor.x,
+                    anchorY: this.joyAnchor.y,
+                    curX: p.x,
+                    curY: p.y,
+                    normX: 0,
+                    normY: 0,
+                    deadzone: this.joyDeadzone,
+                    maxRadius: this.joyMaxRadius,
+                    active: false
+                };
+            } else {
+                const p = this.palmFilter.filter(rawX, rawY, timestampMs);
+                // Aynalı ekran ekseni: kullanıcı elini SAĞA götürünce rawX AZALIR -> dx POZİTİF olur!
+                const dx = (this.joyAnchor.x - p.x) * aspectRatio;
+                const dy = (p.y - this.joyAnchor.y);
+                const dist = Math.hypot(dx, dy);
+
+                let normX = 0;
+                let normY = 0;
+                let active = false;
+
+                if (dist > this.joyDeadzone) {
+                    active = true;
+                    const t = Math.min(1, (dist - this.joyDeadzone) / (this.joyMaxRadius - this.joyDeadzone));
+                    // Yumuşak üstel eğri: merkeze yakın ince ayar, kenarda hızlı 360° dönüş!
+                    const curved = Math.pow(t, 1.45);
+                    normX = (dx / dist) * curved;
+                    normY = (dy / dist) * curved;
+                }
+
+                joystick = {
+                    anchorX: this.joyAnchor.x,
+                    anchorY: this.joyAnchor.y,
+                    curX: p.x,
+                    curY: p.y,
+                    normX,
+                    normY,
+                    deadzone: this.joyDeadzone,
+                    maxRadius: this.joyMaxRadius,
+                    active
+                };
+            }
+            this.pointerFilter.reset();
+        } else if (gesture === 'point') {
+            // İşaret parmağı ucu (landmark 8) -> aynalı ekran koordinatı + rahat erişim marjı
+            const mirroredX = 1.0 - landmarks[8].x;
+            const rawY = landmarks[8].y;
+            const marginX = 0.11;
+            const marginY = 0.10;
+            const mappedX = Math.max(0, Math.min(1, (mirroredX - marginX) / (1 - 2 * marginX)));
+            const mappedY = Math.max(0, Math.min(1, (rawY - marginY) / (1 - 2 * marginY)));
+
+            if (gestureChanged) this.pointerFilter.reset();
+            pointerPos = this.pointerFilter.filter(mappedX, mappedY, timestampMs);
+            this.joyAnchor = null;
         } else {
-            result = this.classifyRuleBased(landmarks);
+            this.joyAnchor = null;
+            this.pointerFilter.reset();
         }
 
-        // Hareket hesapla
-        this.calculateMotion(landmarks);
-        result.palmDeltaX = this.palmDeltaX;
-        result.palmDeltaY = this.palmDeltaY;
-        result.pinchDelta = this.pinchDelta;
-
-        // Çift katmanlı smoothing
-        // 1. History-based majority vote
-        this.history.push(result.gesture);
-        if (this.history.length > this.historySize) this.history.shift();
-        const voted = this.getMostFrequent(this.history);
-
-        // 2. Stability filter — titreşimi önler
-        if (voted === this.currentStableGesture) {
-            this.stableCount = Math.min(this.stableCount + 1, 10);
-        } else {
-            this.stableCount++;
-            if (this.stableCount >= this.stableThreshold) {
-                this.currentStableGesture = voted;
-                this.stableCount = 0;
-            }
-        }
-
-        result.gesture = this.currentStableGesture;
-        return result;
-    }
-
-    // ================================================================
-    // ONNX MODEL SINIFLANDIRMA
-    // ================================================================
-
-    async classifyWithONNX(landmarks) {
-        // Eğitim verisiyle BİREBİR aynı preprocessing
-        const normalized = this.normalizeLandmarks(landmarks);
-        const distances = this.calcFingerDistancesFromNormalized(normalized);
-        const inputArray = [...normalized, ...distances];
-
-        try {
-            const inputTensor = new ort.Tensor('float32', Float32Array.from(inputArray), [1, 73]);
-            const feeds = {};
-            feeds[this.session.inputNames[0]] = inputTensor;
-            
-            const outputData = await this.session.run(feeds);
-            const output = outputData[this.session.outputNames[0]].data;
-
-            // Softmax
-            const maxVal = Math.max(...output);
-            const exps = Array.from(output).map(v => Math.exp(v - maxVal));
-            const sumExps = exps.reduce((a, b) => a + b, 0);
-            const probs = exps.map(v => v / sumExps);
-
-            // En yüksek olasılıklı sınıfı bul
-            let maxIdx = 0;
-            for (let i = 1; i < probs.length; i++) {
-                if (probs[i] > probs[maxIdx]) maxIdx = i;
-            }
-
-            const bestGesture = this.modelClassNames[maxIdx];
-            const bestConf = probs[maxIdx];
-
-            // Confidence haritası oluştur
-            const confidences = { open_palm: 0, pinch: 0, fist: 0, none: 0 };
-            this.modelClassNames.forEach((name, i) => {
-                confidences[name] = Math.round(probs[i] * 1000) / 1000;
-            });
-
-            // Eğer en yüksek confidence eşiğin altındaysa → none
-            let gesture = bestGesture;
-            if (bestConf < this.confidenceThreshold) {
-                gesture = 'none';
-                confidences.none = 1.0 - bestConf;
-            }
-
-            return { gesture, confidence: bestConf, allConfidences: confidences };
-        } catch(e) {
-            console.error("ONNX inference hatası:", e);
-            return this.classifyRuleBased(landmarks);
-        }
-    }
-
-    // ================================================================
-    // RULE-BASED SINIFLANDIRMA (Yedek)
-    // ================================================================
-
-    classifyRuleBased(landmarks) {
-        const f = this.getFingerStates(landmarks);
-        const confidences = { open_palm: 0, pinch: 0, fist: 0, none: 0.1 };
-        let gesture = 'none';
-        let confidence = 0.1;
-
-        const closedCount = [!f.indexOpen, !f.middleOpen, !f.ringOpen, !f.pinkyOpen].filter(Boolean).length;
-        const openCount = 4 - closedCount;
-
-        // Pinch mesafesini el buyuklugune gore normalize et
-        // El buyuklugu = bilek (0) ile orta parmak dibi (9) arasi mesafe
-        const handSize = Math.sqrt(
-            Math.pow(lm[0].x - lm[9].x, 2) + Math.pow(lm[0].y - lm[9].y, 2)
-        ) || 0.1;
-        const normalizedPinch = f.pinchDistance / handSize;
-
-        // ONCELIK SIRASI: FIST > PINCH > OPEN_PALM
-        if (closedCount >= 3) {
-            gesture = 'fist';
-            confidence = closedCount >= 4 ? 0.95 : 0.80;
-            confidences.fist = confidence;
-        }
-        // Normalize edilmis pinch esigi — el kameraya ne kadar uzak olursa olsun tutarli
-        else if (normalizedPinch < 0.35 && closedCount < 3) {
-            gesture = 'pinch';
-            confidence = normalizedPinch < 0.20 ? 0.95 : 0.80;
-            confidences.pinch = confidence;
-        }
-        else if (openCount >= 3) {
-            gesture = 'open_palm';
-            confidence = openCount >= 4 ? 0.95 : 0.80;
-            confidences.open_palm = confidence;
-        }
-
-        confidences[gesture] = confidence;
-        const total = Object.values(confidences).reduce((a, b) => a + b, 0) || 1;
-        for (const key of Object.keys(confidences)) {
-            confidences[key] = Math.round((confidences[key] / total) * 100) / 100;
-        }
-
-        return { gesture, confidence, allConfidences: confidences };
-    }
-
-    /**
-     * Parmak açık/kapalı durumlarını belirler
-     */
-    getFingerStates(lm) {
-        const wrist = lm[0];
-        const dist = (a, b) => Math.sqrt(
-            Math.pow(a.x - b.x, 2) + Math.pow(a.y - b.y, 2)
-        );
-
-        const thumbTipDist = dist(lm[4], lm[2]);
-        const thumbIpDist = dist(lm[3], lm[2]);
-        const thumbOpen = thumbTipDist > thumbIpDist * 1.1;
-
-        const indexOpen  = dist(lm[8], wrist) > dist(lm[6], wrist);
-        const middleOpen = dist(lm[12], wrist) > dist(lm[10], wrist);
-        const ringOpen   = dist(lm[16], wrist) > dist(lm[14], wrist);
-        const pinkyOpen  = dist(lm[20], wrist) > dist(lm[18], wrist);
-
-        const pinchDistance = dist(lm[4], lm[8]);
-
-        const palmCenter = {
-            x: (lm[0].x + lm[5].x + lm[17].x) / 3,
-            y: (lm[0].y + lm[5].y + lm[17].y) / 3
-        };
-        const tipIndices = [8, 12, 16, 20];
-        const tipDists = tipIndices.map(i => dist(lm[i], palmCenter));
-        const avgTipToPalm = tipDists.reduce((a, b) => a + b, 0) / tipDists.length;
-
-        const modeStr = this.useModel ? '🧠Model' : '📏Kural';
-
-        this.debugInfo = {
-            thumbOpen, indexOpen, middleOpen, ringOpen, pinkyOpen,
-            pinchDist: pinchDistance.toFixed(3),
-            tipPalm: avgTipToPalm.toFixed(3),
-            fingers: `${modeStr} ${thumbOpen?'T':'_'}${indexOpen?'I':'_'}${middleOpen?'M':'_'}${ringOpen?'R':'_'}${pinkyOpen?'P':'_'}`
-        };
+        // MediaPipe aynasız görüntü etiketini kullanıcının gördüğü el yönüne çevir
+        const handLabelTR = handedness === 'Left' ? 'Sağ El' : handedness === 'Right' ? 'Sol El' : null;
 
         return {
-            thumbOpen, indexOpen, middleOpen, ringOpen, pinkyOpen,
-            pinchDistance, avgTipToPalm, palmCenter
+            gesture,
+            confidence,
+            multiHandWarning: false,
+            handCount: 1,
+            handedness: handLabelTR,
+            allScores,
+            joystick,
+            pointerPos
         };
     }
 
-    // ================================================================
-    // HAREKET TAKİBİ
-    // ================================================================
-
-    calculateMotion(landmarks) {
-        const palmCenter = {
-            x: (landmarks[0].x + landmarks[5].x + landmarks[17].x) / 3,
-            y: (landmarks[0].y + landmarks[5].y + landmarks[17].y) / 3
-        };
-        const pinchDist = Math.sqrt(
-            Math.pow(landmarks[4].x - landmarks[8].x, 2) +
-            Math.pow(landmarks[4].y - landmarks[8].y, 2)
-        );
-
-        if (this.prevPalmCenter) {
-            this.palmDeltaX = (palmCenter.x - this.prevPalmCenter.x) * 100;
-            this.palmDeltaY = (palmCenter.y - this.prevPalmCenter.y) * 100;
-        } else {
-            this.palmDeltaX = 0;
-            this.palmDeltaY = 0;
+    _updateStability(nextGesture, requiredFrames) {
+        if (nextGesture === this.stableGesture) {
+            this.candidateGesture = nextGesture;
+            this.candidateFrames = 0;
+            return this.stableGesture;
         }
-
-        if (this.prevPinchDist !== null) {
-            this.pinchDelta = (pinchDist - this.prevPinchDist) * 100;
-        } else {
-            this.pinchDelta = 0;
-        }
-
-        this.prevPalmCenter = { ...palmCenter };
-        this.prevPinchDist = pinchDist;
-    }
-
-    // ================================================================
-    // YARDIMCI FONKSİYONLAR
-    // Eğitim verisiyle BİREBİR aynı preprocessing!
-    // ================================================================
-
-    /**
-     * Landmark'ları normalize et:
-     * 1. Bilek (index 0) orijin yapılır
-     * 2. Max mutlak değere bölünerek [-1, 1] aralığına ölçeklenir
-     * Çıktı: 63 elemanlı düz dizi [x0,y0,z0, x1,y1,z1, ...]
-     */
-    normalizeLandmarks(landmarks) {
-        const coords = [];
-        for (const lm of landmarks) {
-            coords.push(lm.x, lm.y, lm.z || 0);
-        }
-        const baseX = coords[0], baseY = coords[1], baseZ = coords[2];
-        const normalized = [];
-        for (let i = 0; i < coords.length; i += 3) {
-            normalized.push(coords[i] - baseX, coords[i+1] - baseY, coords[i+2] - baseZ);
-        }
-        const maxVal = Math.max(...normalized.map(Math.abs)) || 1;
-        return normalized.map(v => v / maxVal);
-    }
-
-    /**
-     * Parmak uçları arası 10 mesafe — NORMALİZE EDİLMİŞ koordinatlardan hesaplanır
-     * (Eğitim verisindeki collect.html ile birebir aynı!)
-     * Tips: 4(thumb), 8(index), 12(middle), 16(ring), 20(pinky)
-     * Her tip'in normalize dizideki başlangıç indexi: tip_landmark * 3
-     */
-    calcFingerDistancesFromNormalized(normalizedCoords) {
-        const tips = [4, 8, 12, 16, 20];
-        const distances = [];
-        for (let i = 0; i < tips.length; i++) {
-            for (let j = i + 1; j < tips.length; j++) {
-                const ai = tips[i] * 3, bi = tips[j] * 3;
-                const dx = normalizedCoords[ai] - normalizedCoords[bi];
-                const dy = normalizedCoords[ai+1] - normalizedCoords[bi+1];
-                const dz = normalizedCoords[ai+2] - normalizedCoords[bi+2];
-                distances.push(Math.sqrt(dx*dx + dy*dy + dz*dz));
+        if (nextGesture === this.candidateGesture) {
+            this.candidateFrames++;
+            if (this.candidateFrames >= requiredFrames) {
+                this.stableGesture = nextGesture;
+                this.candidateFrames = 0;
             }
+        } else {
+            this.candidateGesture = nextGesture;
+            this.candidateFrames = 1;
         }
-        return distances;
+        return this.stableGesture;
     }
 
-    getMostFrequent(arr) {
-        const counts = {};
-        let maxItem = arr[arr.length - 1], maxCount = 0;
-        for (const item of arr) {
-            counts[item] = (counts[item] || 0) + 1;
-            if (counts[item] > maxCount) { maxCount = counts[item]; maxItem = item; }
+    /**
+     * Saf 2D en-boy oranlı (aspect-corrected) el metrikleri — Z derinlik sapması SIFIR!
+     */
+    _compute2DMetrics(lm, aspect) {
+        const dist2 = (a, b) => Math.hypot((a.x - b.x) * aspect, a.y - b.y);
+
+        const palmLen = dist2(lm[0], lm[9]);
+        const palmWidth = dist2(lm[5], lm[17]);
+        const palmSize = Math.max(palmLen, palmWidth, 1e-4);
+
+        const fingerState = (mcpIdx, pipIdx, tipIdx) => {
+            const wrist = lm[0];
+            const mcp = lm[mcpIdx];
+            const pip = lm[pipIdx];
+            const tip = lm[tipIdx];
+
+            const tipDist = dist2(tip, wrist);
+            const pipDist = dist2(pip, wrist);
+            const ratio = tipDist / Math.max(pipDist, 1e-4);
+
+            const v1x = (pip.x - mcp.x) * aspect, v1y = pip.y - mcp.y;
+            const v2x = (tip.x - pip.x) * aspect, v2y = tip.y - pip.y;
+            const m1 = Math.hypot(v1x, v1y) || 1;
+            const m2 = Math.hypot(v2x, v2y) || 1;
+            const cosAngle = (v1x * v2x + v1y * v2y) / (m1 * m2);
+
+            return {
+                extended: ratio > 1.12 && cosAngle > 0.45,
+                curled: ratio < 1.08 || cosAngle < 0.15
+            };
+        };
+
+        const index = fingerState(5, 6, 8);
+        const middle = fingerState(9, 10, 12);
+        const ring = fingerState(13, 14, 16);
+        const pinky = fingerState(17, 18, 20);
+
+        const thumbOutRatio = dist2(lm[4], lm[5]) / palmSize;
+        const thumbDy = lm[4].y - lm[2].y; // Negatif = yukarı bakıyor, Pozitif = aşağı bakıyor
+
+        const extendedCount = [index.extended, middle.extended, ring.extended, pinky.extended].filter(Boolean).length;
+        const curledCount = [index.curled, middle.curled, ring.curled, pinky.curled].filter(Boolean).length;
+
+        return {
+            palmSize,
+            index, middle, ring, pinky,
+            extendedCount,
+            curledCount,
+            thumbOutRatio,
+            thumbDy
+        };
+    }
+
+    _decideGesture(mpName, mpScore, m) {
+        const scores = { open_palm: 0, point: 0, thumb_up: 0, thumb_down: 0, fist: 0 };
+
+        if (mpName === 'Open_Palm') scores.open_palm = mpScore;
+        if (mpName === 'Pointing_Up') scores.point = mpScore;
+        if (mpName === 'Thumb_Up') scores.thumb_up = mpScore;
+        if (mpName === 'Thumb_Down') scores.thumb_down = mpScore;
+        if (mpName === 'Closed_Fist') scores.fist = mpScore;
+
+        // 1. 👍 BAŞPARMAK YUKARI -> YAKINLAŞ (Yerleşik %99 kararlı sınıf + 2D destek)
+        const geomThumbUp = m.curledCount === 4 && m.thumbOutRatio > 0.48 && m.thumbDy < -0.04;
+        if ((mpName === 'Thumb_Up' && mpScore >= 0.45) || geomThumbUp) {
+            const conf = mpName === 'Thumb_Up' ? Math.max(mpScore, 0.85) : 0.85;
+            scores.thumb_up = conf;
+            return { rawGesture: 'thumb_up', confidence: conf, allScores: scores };
         }
-        return maxItem;
+
+        // 2. 👎 BAŞPARMAK AŞAĞI -> UZAKLAŞ
+        const geomThumbDown = m.curledCount === 4 && m.thumbOutRatio > 0.48 && m.thumbDy > 0.04;
+        if ((mpName === 'Thumb_Down' && mpScore >= 0.45) || geomThumbDown) {
+            const conf = mpName === 'Thumb_Down' ? Math.max(mpScore, 0.85) : 0.85;
+            scores.thumb_down = conf;
+            return { rawGesture: 'thumb_down', confidence: conf, allScores: scores };
+        }
+
+        // 3. ☝️ İŞARET PARMAĞI -> ÜLKE SEÇİMİ (Yukarı veya yana işaret tam destekli)
+        const mpPoint = mpName === 'Pointing_Up' && mpScore >= 0.45;
+        const geomPoint = m.index.extended && !m.middle.extended && !m.ring.extended && !m.pinky.extended;
+        if (mpPoint || geomPoint) {
+            const conf = mpPoint ? Math.max(mpScore, 0.86) : 0.88;
+            scores.point = conf;
+            return { rawGesture: 'point', confidence: conf, allScores: scores };
+        }
+
+        // 4. ✊ YUMRUK -> DURDUR (Başparmak dışarıda değilken)
+        const mpFist = mpName === 'Closed_Fist' && mpScore >= 0.50;
+        const geomFist = m.curledCount === 4 && m.thumbOutRatio < 0.46;
+        if (mpFist || geomFist) {
+            const conf = mpFist ? Math.max(mpScore, 0.85) : 0.84;
+            scores.fist = conf;
+            return { rawGesture: 'fist', confidence: conf, allScores: scores };
+        }
+
+        // 5. ✋ AÇIK AVUÇ -> SANAL JOYSTICK (Aktifken el yana yatsa bile 3+ parmak açıkta kopmaz!)
+        const mpPalm = mpName === 'Open_Palm' && mpScore >= (this.stableGesture === 'open_palm' ? 0.30 : 0.45);
+        const geomPalm = this.stableGesture === 'open_palm' ? (m.extendedCount >= 3) : (m.extendedCount === 4);
+        if (mpPalm || geomPalm) {
+            const conf = mpPalm ? Math.max(mpScore, 0.86) : 0.85;
+            scores.open_palm = conf;
+            return { rawGesture: 'open_palm', confidence: conf, allScores: scores };
+        }
+
+        return { rawGesture: 'none', confidence: 0, allScores: scores };
     }
 }
 
-// Global
-let gestureClassifier;
-function initGestureClassifier() {
-    gestureClassifier = new GestureClassifier();
-    return gestureClassifier;
-}
+window.GestureClassifier = GestureClassifier;

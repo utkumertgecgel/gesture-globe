@@ -3,27 +3,19 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>GestureGlobe — El Hareketleriyle 3D Dünya</title>
-    <meta name="description" content="Kameradan el hareketleriyle 3D dünya küresini döndür, yakınlaş ve etkileşimde bulun. İleri Derin Öğrenme Final Projesi.">
-    
-    <!-- Three.js -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-    
-    <!-- MediaPipe Hands -->
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
-    
-    <!-- ONNX Runtime Web -->
-    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
-    
-    <!-- Google Fonts -->
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;600;700&display=swap" rel="stylesheet">
-    
+    <title>GestureGlobe — 3D Haritalı Dünya & El Hareketli Kontrol</title>
+    <meta name="description" content="El hareketleriyle 3D haritalı dünya küresini döndür, yakınlaş ve işaret parmağınla ülkeleri seç.">
+
+    <!-- Yerel Kütüphaneler (Hızlı & Çevrimdışı Çalışır) -->
+    <script src="vendor/three.min.js"></script>
+    <script src="assets/topojson-client.min.js"></script>
+
+    <!-- Yazı Tipleri -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="css/styles.css">
 </head>
 <body>
-    <!-- Loading Screen -->
+    <!-- Yükleme Ekranı -->
     <div id="loading-screen">
         <div class="loader-container">
             <div class="globe-loader">
@@ -32,115 +24,164 @@
                 <div class="globe-ring"></div>
             </div>
             <h1 class="loader-title">GestureGlobe</h1>
-            <p class="loader-subtitle">El hareketleriyle dünyayı keşfet</p>
+            <p class="loader-subtitle">3D haritalı dünyayı el hareketlerinle keşfet</p>
             <div class="loader-progress">
                 <div class="loader-progress-bar" id="progress-bar"></div>
             </div>
-            <p class="loader-status" id="loading-status">Yükleniyor...</p>
+            <p class="loader-status" id="loading-status">Hazırlanıyor...</p>
         </div>
     </div>
 
-    <!-- Main Application -->
+    <!-- Ana Uygulama -->
     <div id="app" class="hidden">
-        <!-- 3D Globe Canvas -->
+        <!-- 3D Dünya Küresi -->
         <div id="globe-container"></div>
 
-        <!-- Camera Feed (overlay, bottom-left) -->
-        <div id="camera-panel">
-            <div class="panel-header">
-                <span class="panel-dot red"></span>
-                <span class="panel-dot yellow"></span>
-                <span class="panel-dot green"></span>
-                <span class="panel-title">Kamera</span>
-            </div>
-            <div class="camera-wrapper">
-                <video id="camera-feed" autoplay playsinline></video>
-                <canvas id="hand-overlay"></canvas>
+        <!-- İşaret Parmağı Lazer İmleci + Bekleme (Dwell) Halkası + Anlık Ülke Etiketi -->
+        <div id="finger-cursor" class="hidden" aria-hidden="true">
+            <svg class="cursor-ring-svg" viewBox="0 0 48 48">
+                <circle class="cursor-ring-bg" cx="24" cy="24" r="19"></circle>
+                <circle class="cursor-ring-progress" id="cursor-dwell-ring" cx="24" cy="24" r="19"></circle>
+            </svg>
+            <div class="cursor-dot"></div>
+            <div class="cursor-tag hidden" id="cursor-country-tag">
+                <span id="cursor-tag-flag">🌍</span>
+                <span id="cursor-tag-name">Türkiye</span>
             </div>
         </div>
 
-        <!-- Gesture Info Panel (top-right) -->
+        <!-- Çift El Uyarısı -->
+        <div id="two-hand-warning" class="hidden" role="alert">
+            <span class="warning-icon">⚠️</span>
+            <span>Tek el kullanın (sağ veya sol) — Kamerada birden fazla el algılandı</span>
+        </div>
+
+        <!-- Üst-Sol: FPS + Harita Teması + Sıfırla -->
+        <div id="top-left-bar">
+            <div class="pill-chip" id="fps-counter">
+                <span id="fps-value">60</span> FPS
+                <span class="chip-sep">·</span>
+                <span id="delegate-badge">GPU</span>
+            </div>
+            <div class="map-style-group" role="group" aria-label="Harita Görünümü">
+                <button class="style-btn active" data-style="satellite" title="4K NASA Uydu Haritası">Uydu</button>
+                <button class="style-btn" data-style="political" title="Siyasi Ülke Haritası">Siyasi</button>
+                <button class="style-btn" data-style="night" title="4K Gece Işıkları">Gece</button>
+            </div>
+            <button class="icon-btn" id="btn-reset" title="Başlangıç görünümüne dön">↺ Sıfırla</button>
+        </div>
+
+        <!-- Üst-Orta: Başlık + Aktif / Seçili Ülke Kartı -->
+        <div id="top-center-stack">
+            <div id="app-title">
+                <h1>Gesture<span class="accent">Globe</span></h1>
+            </div>
+
+            <div id="country-card" class="hidden">
+                <span class="country-card-flag" id="country-flag">🇹🇷</span>
+                <div class="country-card-body">
+                    <div class="country-card-top">
+                        <h2 id="country-name">Türkiye</h2>
+                        <span class="country-state-badge" id="country-state-badge">Önizleme</span>
+                    </div>
+                    <p class="country-card-meta" id="country-meta">Türkiye · TR · 39.0°K, 35.0°D</p>
+                </div>
+                <button id="country-clear-btn" class="country-clear-btn hidden" title="Seçimi temizle">✕</button>
+            </div>
+        </div>
+
+        <!-- Zoom Göstergesi -->
+        <div id="zoom-indicator" class="hidden">
+            <div class="zoom-ind-label" id="zoom-ind-value">Yakınlaştırma · 1.0×</div>
+            <div class="zoom-ind-track">
+                <div class="zoom-ind-fill" id="zoom-ind-fill"></div>
+            </div>
+            <div class="zoom-ind-hint">👍 Yukarı: Yaklaş · 👎 Aşağı: Uzaklaş</div>
+        </div>
+
+        <!-- Alt-Sol: Kamera Önizleme Paneli -->
+        <div id="camera-panel">
+            <div class="panel-header">
+                <span class="status-led" id="camera-led"></span>
+                <span class="panel-title">Kamera</span>
+                <select id="camera-select" class="camera-select hidden" title="Kamera seç"></select>
+            </div>
+            <div class="camera-wrapper" id="camera-wrapper">
+                <video id="camera-feed" autoplay playsinline muted></video>
+                <canvas id="hand-overlay"></canvas>
+                <div class="hand-badge hidden" id="hand-side-badge">Sağ El</div>
+            </div>
+        </div>
+
+        <!-- Üst-Sağ: Aktif Hareket Paneli -->
         <div id="gesture-panel">
             <div class="panel-header">
-                <span class="panel-dot red"></span>
-                <span class="panel-dot yellow"></span>
-                <span class="panel-dot green"></span>
-                <span class="panel-title">Gesture Tanıma</span>
+                <span class="panel-title">El Hareketi</span>
+                <span class="panel-sub" id="gesture-model-tag">MediaPipe</span>
             </div>
             <div class="gesture-content">
                 <div class="current-gesture">
-                    <span class="gesture-icon" id="gesture-icon">✋</span>
+                    <span class="gesture-icon" id="gesture-icon">—</span>
                     <div class="gesture-info">
                         <span class="gesture-name" id="gesture-name">Bekleniyor...</span>
-                        <span class="gesture-confidence" id="gesture-confidence">—</span>
+                        <span class="gesture-confidence" id="gesture-confidence">Kameraya elini göster</span>
                     </div>
                 </div>
-                <div class="confidence-bars" id="confidence-bars">
-                    <!-- Dynamically filled -->
-                </div>
+                <div class="confidence-bars" id="confidence-bars"></div>
             </div>
         </div>
 
-        <!-- Gesture Guide (bottom-right) -->
+        <!-- Alt-Sağ: Hareket Rehberi -->
         <div id="guide-panel">
             <div class="panel-header">
-                <span class="panel-dot red"></span>
-                <span class="panel-dot yellow"></span>
-                <span class="panel-dot green"></span>
-                <span class="panel-title">Hareketler</span>
-                <button class="panel-toggle" id="guide-toggle">▼</button>
+                <span class="panel-title">Kontroller</span>
+                <button class="panel-toggle" id="guide-toggle" title="Aç / Kapat">▼</button>
             </div>
             <div class="guide-content" id="guide-content">
-                <div class="guide-item">
+                <div class="guide-item" data-guide="point">
+                    <span class="guide-gesture-icon">☝️</span>
+                    <div class="guide-text">
+                        <strong>İşaret Parmağı</strong>
+                        <span>Ülke seç ve ismini gör</span>
+                    </div>
+                </div>
+                <div class="guide-item" data-guide="open_palm">
                     <span class="guide-gesture-icon">✋</span>
                     <div class="guide-text">
-                        <strong>Açık Avuç</strong>
-                        <span>Küreyi döndür</span>
+                        <strong>Açık Avuç (Joystick)</strong>
+                        <span>Hafif sağ/sol/yukarı/aşağı tut</span>
                     </div>
                 </div>
-                <div class="guide-item">
-                    <span class="guide-gesture-icon">🤏</span>
+                <div class="guide-item" data-guide="thumb_up">
+                    <span class="guide-gesture-icon">👍</span>
                     <div class="guide-text">
-                        <strong>Kıstırma</strong>
-                        <span>Yakınlaş / Uzaklaş</span>
+                        <strong>Başparmak Yukarı</strong>
+                        <span>Yakınlaş (Zoom In)</span>
                     </div>
                 </div>
-                <div class="guide-item">
+                <div class="guide-item" data-guide="thumb_down">
+                    <span class="guide-gesture-icon">👎</span>
+                    <div class="guide-text">
+                        <strong>Başparmak Aşağı</strong>
+                        <span>Uzaklaş (Zoom Out)</span>
+                    </div>
+                </div>
+                <div class="guide-item" data-guide="fist">
                     <span class="guide-gesture-icon">✊</span>
                     <div class="guide-text">
                         <strong>Yumruk</strong>
-                        <span>Durdur</span>
+                        <span>Küreyi durdur</span>
                     </div>
                 </div>
-
+                <div class="guide-footnote">
+                    Sağ veya sol tek el · Fare ile de çalışır
+                </div>
             </div>
-        </div>
-
-        <!-- Country Info Popup -->
-        <div id="country-popup" class="hidden">
-            <div class="country-header">
-                <span class="country-flag" id="country-flag">🌍</span>
-                <h3 id="country-name">—</h3>
-            </div>
-            <div class="country-details">
-                <p><strong>Başkent:</strong> <span id="country-capital">—</span></p>
-                <p><strong>Nüfus:</strong> <span id="country-population">—</span></p>
-            </div>
-        </div>
-
-        <!-- FPS Counter -->
-        <div id="fps-counter">
-            <span id="fps-value">0</span> FPS
-        </div>
-
-        <!-- Title -->
-        <div id="app-title">
-            <h1>Gesture<span class="accent">Globe</span></h1>
-            <p>El hareketleriyle dünyayı keşfet</p>
         </div>
     </div>
 
-    <!-- Scripts -->
+    <!-- Uygulama Modülleri -->
+    <script src="js/country-data.js"></script>
     <script src="js/globe-controller.js"></script>
     <script src="js/hand-tracker.js"></script>
     <script src="js/gesture-classifier.js"></script>
